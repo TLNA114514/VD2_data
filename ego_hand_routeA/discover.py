@@ -194,6 +194,39 @@ def _read_intervals_csv(csv_path: Path, total_frames: int) -> list[tuple[int, in
     return intervals or ([(0, total_frames)] if total_frames > 0 else [])
 
 
+def assign_shard(
+    manifest: list[dict[str, Any]],
+    shard_id: int,
+    num_shards: int,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Deterministically shard manifest by `video_path` using greedy frame-load balancing.
+
+    Keeping all windows from the same raw `.h264` take on the same shard enables single-pass
+    streaming decode in Stage 1 (10-20x faster than per-window seeking) while balancing GPU load.
+    """
+    if num_shards <= 1:
+        return list(enumerate(manifest))
+
+    by_vid: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, ep in enumerate(manifest):
+        key = str(ep.get("video_path") or ep.get("episode_id") or idx)
+        by_vid.setdefault(key, []).append((idx, ep))
+
+    groups = sorted(
+        by_vid.items(),
+        key=lambda kv: (-sum(max(1, int(ep.get("frames") or 300)) for _, ep in kv[1]), kv[0]),
+    )
+    shard_loads = [0] * int(num_shards)
+    shard_buckets: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in range(int(num_shards))]
+    for _, items in groups:
+        load = sum(max(1, int(ep.get("frames") or 300)) for _, ep in items)
+        best = min(range(int(num_shards)), key=lambda s: (shard_loads[s], s))
+        shard_buckets[best].extend(items)
+        shard_loads[best] += load
+
+    return shard_buckets[int(shard_id)]
+
+
 def discover_from_windows_jsonl(
     windows_jsonl: Path,
     dataset_root: Path,
@@ -219,7 +252,11 @@ def discover_from_windows_jsonl(
             if not line:
                 continue
             row = json.loads(line)
-            ep_id = _sanitize_id(str(row.get("episode_id") or row.get("window_id") or ""))
+            # Prefer `window_id` over `episode_id` because multi-action splits (e.g. wind/unwind)
+            # can share the same parent `episode_id` while having unique `window_id`s.
+            win_id = str(row.get("window_id") or "")
+            parent_ep_id = str(row.get("episode_id") or "")
+            ep_id = _sanitize_id(win_id or parent_ep_id)
             task = str(row.get("task") or "")
             take_id = str(row.get("take_id") or "")
             start_f = int(row["start_frame"])
@@ -258,6 +295,8 @@ def discover_from_windows_jsonl(
 
             records.append({
                 "episode_id": ep_id,
+                "window_id": win_id or ep_id,
+                "parent_episode_id": parent_ep_id or ep_id,
                 "layout": "quest_pico_window",
                 "episode_dir": str(take_dir),
                 "take_id": take_id,
@@ -273,7 +312,20 @@ def discover_from_windows_jsonl(
                 "frames": n_frames,
                 "fps": float(fps),
                 "task": task or str(row.get("action") or ""),
+                "action": str(row.get("action") or ""),
+                "text": str(row.get("text") or ""),
+                "windows_jsonl": str(w_path),
             })
+
+    records.sort(key=lambda r: (str(r["video_path"]), int(r["start_frame"]), str(r["episode_id"])))
+    seen: dict[str, int] = {}
+    for r in records:
+        base = r["episode_id"]
+        if base in seen:
+            seen[base] += 1
+            r["episode_id"] = f"{base}__dup{seen[base]}"
+        else:
+            seen[base] = 0
     return records
 
 

@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .discover import assign_shard
 from .geometry import (
     BONE_PAIRS,
     apply_bimanual_collision_guard,
@@ -103,7 +104,7 @@ def main() -> int:
     import torch
 
     manifest: list[dict[str, Any]] = json.loads(args.manifest.read_text(encoding="utf-8"))
-    my_indexed = [(i, r) for i, r in enumerate(manifest) if (i % args.num_shards) == args.shard_id]
+    my_indexed = assign_shard(manifest, args.shard_id, args.num_shards)
 
     out_root = args.output_dir.expanduser().resolve()
     tmp_dir = out_root / "tmp_vd2"
@@ -266,12 +267,16 @@ def main() -> int:
             qa = compute_self_qa_metrics(joints_cam, hp_out, go_out, pred_valid)
             summary = {
                 "episode_id": ep_id,
+                "window_id": ep.get("window_id", ep_id),
+                "parent_episode_id": ep.get("parent_episode_id", ep_id),
                 "layout": ep.get("layout"),
                 "take_id": ep.get("take_id", ""),
                 "start_frame": ep.get("start_frame"),
                 "end_frame_exclusive": ep.get("end_frame_exclusive"),
                 "video_path": ep.get("video_path"),
                 "task": ep.get("task", ""),
+                "action": ep.get("action", ""),
+                "text": ep.get("text", ""),
                 "used_hardware_cleaner": used_cleaner,
                 "camera_model": ep.get("camera_model"),
                 "intrinsics": [round(float(x), 3) for x in intr4],

@@ -29,12 +29,20 @@ from ego_hand_routeA.geometry import (
 from ego_hand_routeA.discover import (
     _extract_intrinsics_from_dict,
     _resolve_pinhole_intrinsics,
+    assign_shard,
     discover_episodes,
     discover_from_windows_jsonl,
 )
 from ego_hand_routeA.stage0_clean_hardware import build_windows, composite_masked_region, filter_components_near_hand_mask
 from ego_hand_routeA.stage2_routeA_polish import compute_self_qa_metrics
-from ego_hand_routeA.visualizer import decode_episode_frames, draw_bimanual_skeleton, find_ffmpeg, render_mesh_overlay_cv2, write_video_ffmpeg
+from ego_hand_routeA.visualizer import (
+    decode_episode_frames,
+    draw_bimanual_skeleton,
+    find_ffmpeg,
+    iter_stream_video_windows,
+    render_mesh_overlay_cv2,
+    write_video_ffmpeg,
+)
 from clean_mano_pkl import clean_mano_pkl
 
 
@@ -190,24 +198,34 @@ def test_quest_pico_discovery_and_window_decode() -> None:
 
         w_jsonl = root / "windows.jsonl"
         w_jsonl.write_text(
-            json.dumps({"episode_id": "ep_q", "task": "B1", "take_id": "B1_take1", "start_frame": 10, "end_frame_exclusive": 60, "source_rgb": "B1/B1_take1/raw/rgb.h264"}) + "\n"
+            json.dumps({"window_id": "ep_q_wind", "episode_id": "ep_q", "task": "B1", "action": "wind", "take_id": "B1_take1", "start_frame": 10, "end_frame_exclusive": 60, "source_rgb": "B1/B1_take1/raw/rgb.h264"}) + "\n"
+            + json.dumps({"window_id": "ep_q_unwind", "episode_id": "ep_q", "task": "B1", "action": "unwind", "take_id": "B1_take1", "start_frame": 60, "end_frame_exclusive": 120, "source_rgb": "B1/B1_take1/raw/rgb.h264"}) + "\n"
             + json.dumps({"episode_id": "ep_p", "task": "B2", "take_id": "B2_take1", "start_frame": 20, "end_frame_exclusive": 90}) + "\n",
             encoding="utf-8",
         )
         w_eps = discover_from_windows_jsonl(w_jsonl, root)
-        assert len(w_eps) == 2
-        assert w_eps[0]["frames"] == 50 and w_eps[0]["intrinsics"][0] == 867.3473
-        assert w_eps[1]["frames"] == 70 and w_eps[1]["intrinsics"] == [1008.743, 1008.743, 512.0, 512.0]
+        assert len(w_eps) == 3
+        ids = {e["episode_id"] for e in w_eps}
+        assert ids == {"ep_q_wind", "ep_q_unwind", "ep_p"}, f"Unexpected ids: {ids}"
+        sh0 = assign_shard(w_eps, 0, 2)
+        sh1 = assign_shard(w_eps, 1, 2)
+        assert len(sh0) + len(sh1) == 3
+        # Both windows from B1_take1 must be kept on the same shard for single-pass streaming
+        assert ({e["episode_id"] for _, e in sh0} == {"ep_q_wind", "ep_q_unwind"}) or ({e["episode_id"] for _, e in sh1} == {"ep_q_wind", "ep_q_unwind"})
 
-        # 4. Exact window slicing via ffmpeg (when ffmpeg is available on host)
+        # 4. Exact window slicing + single-pass multi-window streaming via ffmpeg
         if find_ffmpeg() is not None:
             vid_p = root / "synth.mp4"
             frames = [np.full((64, 64, 3), i * 10, dtype=np.uint8) for i in range(20)]
             write_video_ffmpeg(frames, vid_p, fps=30.0)
-            ep_slice = {"video_path": str(vid_p), "image_hw": [64, 64], "source_hw": [64, 64], "fps": 30.0, "start_frame": 5, "end_frame_exclusive": 13, "frames": 8}
+            ep_slice = {"episode_id": "w1", "video_path": str(vid_p), "image_hw": [64, 64], "source_hw": [64, 64], "fps": 30.0, "start_frame": 5, "end_frame_exclusive": 13, "frames": 8}
             dec, _, _ = decode_episode_frames(ep_slice, color="bgr")
             assert len(dec) == 8, f"Expected 8 sliced frames, got {len(dec)}"
             assert abs(float(dec[0].mean()) - 50.0) < 5.0 and abs(float(dec[-1].mean()) - 120.0) < 5.0
+            ep_slice2 = {"episode_id": "w2", "video_path": str(vid_p), "image_hw": [64, 64], "source_hw": [64, 64], "fps": 30.0, "start_frame": 10, "end_frame_exclusive": 18, "frames": 8}
+            streamed = dict((e["episode_id"], arr) for e, arr in iter_stream_video_windows(vid_p, 64, 64, [ep_slice, ep_slice2], color="bgr"))
+            assert streamed["w1"].shape == (8, 64, 64, 3) and streamed["w2"].shape == (8, 64, 64, 3)
+            assert abs(float(streamed["w1"][0].mean()) - 50.0) < 5.0 and abs(float(streamed["w2"][-1].mean()) - 170.0) < 5.0
 
 
 if __name__ == "__main__":

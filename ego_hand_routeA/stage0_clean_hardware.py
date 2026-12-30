@@ -22,6 +22,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .discover import assign_shard
 from .visualizer import decode_episode_frames, stamp_tile, write_video_ffmpeg
 
 
@@ -468,7 +469,7 @@ def main() -> int:
     args = ap.parse_args()
 
     manifest: list[dict[str, Any]] = json.loads(args.manifest.read_text(encoding="utf-8"))
-    my_eps = [r for i, r in enumerate(manifest) if (i % args.num_shards) == args.shard_id]
+    my_eps = [r for _, r in assign_shard(manifest, args.shard_id, args.num_shards)]
 
     prompts = [p.strip() for item in args.prompts for p in item.split(",") if p.strip()]
     if args.substage in ("both", "sam3"):

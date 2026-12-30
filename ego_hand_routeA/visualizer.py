@@ -160,6 +160,89 @@ def _decode_frames_via_ffmpeg(
     return frames
 
 
+def iter_stream_video_windows(
+    video_path: Path,
+    w: int,
+    h: int,
+    windows: list[dict[str, Any]],
+    *,
+    color: str = "rgb",
+):
+    """Stream a single video (e.g. long raw Annex-B `.h264`) ONCE via ffmpeg and yield `(ep, frames_arr)` per window.
+
+    Avoids O(N^2) redundant decoding when extracting dozens of `[start_frame, end_frame_exclusive)` windows
+    from the same 18,000-frame raw `.h264` take. Handles overlapping windows cleanly with minimal RAM.
+    """
+    if not windows:
+        return
+    ffmpeg_bin = find_ffmpeg()
+    if ffmpeg_bin is None:
+        raise RuntimeError(f"ffmpeg is required to stream {video_path}")
+
+    pix_fmt = "rgb24" if color == "rgb" else "bgr24"
+    ordered = sorted(windows, key=lambda ep: (int(ep["start_frame"]), int(ep["end_frame_exclusive"])))
+    max_end = max(int(ep["end_frame_exclusive"]) for ep in ordered)
+
+    cmd: list[str] = [ffmpeg_bin, "-hide_banner", "-loglevel", "error"]
+    if video_path.suffix.lower() in (".h264", ".264"):
+        cmd += ["-f", "h264"]
+    elif video_path.suffix.lower() in (".hevc", ".h265", ".265"):
+        cmd += ["-f", "hevc"]
+    cmd += ["-i", str(video_path)]
+    cmd += _ffmpeg_passthrough_args(ffmpeg_bin)
+    cmd += ["-frames:v", str(max_end), "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]
+
+    frame_bytes = int(h) * int(w) * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+
+    starts_at: dict[int, list[dict[str, Any]]] = {}
+    for ep in ordered:
+        starts_at.setdefault(int(ep["start_frame"]), []).append(ep)
+    active: dict[str, tuple[dict[str, Any], list[np.ndarray]]] = {}
+
+    fi = 0
+    try:
+        while fi < max_end:
+            buf = bytearray()
+            while len(buf) < frame_bytes:
+                chunk = proc.stdout.read(frame_bytes - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if len(buf) < frame_bytes:
+                break
+
+            for ep in starts_at.pop(fi, ()):
+                active[str(ep["episode_id"])] = (ep, [])
+
+            if active:
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3).copy()
+                done_ids: list[str] = []
+                for eid, (ep, flist) in active.items():
+                    flist.append(frame)
+                    if fi + 1 >= int(ep["end_frame_exclusive"]):
+                        done_ids.append(eid)
+                for eid in done_ids:
+                    ep_done, flist = active.pop(eid)
+                    yield ep_done, np.stack(flist, axis=0)
+            fi += 1
+
+        # Flush any partially truncated trailing window if video ended slightly before end_frame_exclusive
+        for _, (ep_rem, flist) in list(active.items()):
+            if flist:
+                yield ep_rem, np.stack(flist, axis=0)
+        active.clear()
+        proc.stdout.close()
+        err_msg = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        ret = proc.wait()
+        if ret != 0 and fi == 0:
+            raise RuntimeError(f"ffmpeg stream decode failed ({ret}) for {video_path}: {err_msg}")
+    except Exception:
+        proc.kill()
+        raise
+
+
 def decode_episode_frames(
     ep: dict[str, Any],
     *,

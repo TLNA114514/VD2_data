@@ -22,7 +22,8 @@ import cv2
 import numpy as np
 import torch
 
-from .visualizer import decode_episode_frames
+from .discover import assign_shard
+from .visualizer import decode_episode_frames, iter_stream_video_windows
 
 
 def _fill_nan_seq(arr: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -59,7 +60,7 @@ def main() -> int:
     args = ap.parse_args()
 
     manifest: list[dict[str, Any]] = json.loads(args.manifest.read_text(encoding="utf-8"))
-    my_eps = [r for i, r in enumerate(manifest) if (i % args.num_shards) == args.shard_id]
+    my_eps = [r for _, r in assign_shard(manifest, args.shard_id, args.num_shards)]
 
     out_root = args.output_dir.expanduser().resolve()
     tmp_dir = out_root / "tmp_vd2"
@@ -95,76 +96,161 @@ def main() -> int:
     op_idx = list(ManoModel.openpose)
     print(f"[stage1-vd2 shard {args.shard_id}] Loaded ViDiHand2 ONCE in {time.perf_counter()-t_load0:.2f}s", flush=True)
 
-    t_shard0 = time.perf_counter()
-    n_ok = n_err = 0
-    for idx_i, ep in enumerate(todo, start=1):
+    def _infer_and_save(
+        ep: dict[str, Any],
+        video: np.ndarray,
+        intr4: np.ndarray,
+        fps: float,
+        used_clean: bool,
+        t_ep0: float,
+        done_count: int,
+    ) -> None:
         ep_id = ep["episode_id"]
+        T, H, W, _ = video.shape
+        fx, fy, cx, cy = [float(x) for x in intr4]
+        K = np.repeat(np.array([[[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]], dtype=np.float64), T, axis=0)
+        start_f = int(ep.get("start_frame") or 0)
+        sample = {"video": video, "K": K, "fps": float(fps), "source_frame_ids": np.arange(start_f, start_f + T, dtype=np.int64)}
+
+        t_inf0 = time.perf_counter()
+        pred = model(sample, mode="autoregressive", decode="clip", fit_mano=True, resize=int(args.resize))
+        t_inf = time.perf_counter() - t_inf0
+
+        mano_p = pred["mano"]
+        joint_p = pred["joint"]
+        valid = np.asarray(mano_p["valid"], dtype=bool)
+        joints_mano_order = model.mano.mano2joint(mano_p)
+        joints_op_raw = joints_mano_order[:, :, op_idx, :]
+        joints_direct_op = np.asarray(joint_p["joints3d"], dtype=np.float32)[:, :, op_idx, :]
+        go_raw = np.asarray(mano_p["global_orient"], dtype=np.float32)[:, :, 0, :, :]
+        hp_raw = np.asarray(mano_p["hand_pose"], dtype=np.float32)
+        bt_raw = np.asarray(mano_p["betas"], dtype=np.float32)
+
+        joints_cam = np.zeros((T, 2, 21, 3), dtype=np.float32)
+        joints_direct = np.zeros((T, 2, 21, 3), dtype=np.float32)
+        go_re = np.zeros((T, 2, 3, 3), dtype=np.float32)
+        hp_re = np.zeros((T, 2, 15, 3, 3), dtype=np.float32)
+        betas_med = np.zeros((2, 10), dtype=np.float32)
+
+        for hi in (0, 1):
+            vm = valid[:, hi] & np.isfinite(joints_op_raw[:, hi, 0, 2])
+            valid[:, hi] = vm
+            joints_cam[:, hi] = _fill_nan_seq(joints_op_raw[:, hi], vm)
+            vm_d = vm & np.isfinite(joints_direct_op[:, hi]).all(axis=(1, 2))
+            joints_direct[:, hi] = _fill_nan_seq(joints_direct_op[:, hi], vm_d) if vm_d.any() else joints_cam[:, hi]
+            go_re[:, hi] = _fill_nan_seq(go_raw[:, hi], vm)
+            hp_re[:, hi] = _fill_nan_seq(hp_raw[:, hi], vm)
+            betas_med[hi] = np.median(bt_raw[vm, hi], axis=0) if vm.any() else np.zeros((10,), dtype=np.float32)
+
+        out_tmp = tmp_dir / f"{ep_id}.tmp.npz"
+        out_final = tmp_dir / f"{ep_id}.npz"
+        np.savez_compressed(
+            out_tmp,
+            joints_cam=joints_cam,
+            joints_cam_direct=joints_direct,
+            global_orient_rotmat_right_equiv=go_re,
+            hand_pose_rotmat_right_equiv=hp_re,
+            betas=betas_med,
+            pred_valid=valid,
+            intrinsics=intr4,
+            image_hw=np.asarray([H, W], dtype=np.int32),
+            fps=np.asarray(float(fps), dtype=np.float32),
+            vd2_infer_s=np.asarray(float(t_inf), dtype=np.float32),
+            used_hardware_cleaner=np.asarray(bool(used_clean)),
+        )
+        out_tmp.rename(out_final)
+        if done_count <= 3 or done_count % 10 == 0 or done_count == len(todo):
+            eta = ((time.perf_counter() - t_shard0) / done_count) * (len(todo) - done_count)
+            print(
+                f"[stage1-vd2 shard {args.shard_id}] [{done_count:4d}/{len(todo)}] {ep_id} (T={T}, clean={used_clean}) "
+                f"L={int(valid[:,0].sum())} R={int(valid[:,1].sum())} | ep={time.perf_counter()-t_ep0:.1f}s | ETA={eta/60:.1f}m",
+                flush=True,
+            )
+        del sample, pred, mano_p, joint_p, joints_mano_order
+
+    t_shard0 = time.perf_counter()
+    n_ok = n_err = done_i = 0
+
+    # Group pending windows sharing the same raw video_path so long `.h264` takes decode ONCE sequentially
+    stream_groups: dict[str, list[dict[str, Any]]] = {}
+    standalone_eps: list[dict[str, Any]] = []
+    for ep in todo:
+        clean_p = (clean_dir / f"{ep['episode_id']}.mp4") if args.use_cleaned else None
+        has_clean = clean_p is not None and clean_p.is_file()
+        can_stream = (
+            (not has_clean)
+            and ep.get("camera_model") != "kb4_fisheye"
+            and ep.get("start_frame") is not None
+            and ep.get("end_frame_exclusive") is not None
+            and bool(ep.get("source_hw") or ep.get("image_hw"))
+        )
+        if can_stream:
+            stream_groups.setdefault(str(ep["video_path"]), []).append(ep)
+        else:
+            standalone_eps.append(ep)
+
+    for vid_str, grp in list(stream_groups.items()):
+        if len(grp) < 2:
+            standalone_eps.extend(grp)
+            del stream_groups[vid_str]
+
+    # 1. Single-pass streaming decode for multi-window takes (e.g. Quest/PICO raw/rgb.h264)
+    for vid_str, grp in stream_groups.items():
+        vid_p = Path(vid_str)
+        src_hw = grp[0].get("source_hw") or grp[0].get("image_hw")
+        H_src, W_src = int(src_hw[0]), int(src_hw[1])
+        print(
+            f"[stage1-vd2 shard {args.shard_id}] Single-pass streaming {len(grp)} windows from {vid_p.parent.parent.name}/{vid_p.name}",
+            flush=True,
+        )
+        try:
+            t_win0 = time.perf_counter()
+            for ep, video in iter_stream_video_windows(vid_p, W_src, H_src, grp, color="rgb"):
+                ep_id = ep["episode_id"]
+                done_i += 1
+                try:
+                    if len(video) < 5:
+                        raise RuntimeError(f"Decoded fewer than 5 frames ({len(video)}) for {ep_id}")
+                    intr4 = np.asarray(ep["intrinsics"], dtype=np.float32)
+                    fps = float(ep.get("fps", 30.0))
+                    _infer_and_save(ep, video, intr4, fps, False, t_win0, done_i)
+                    n_ok += 1
+                except Exception as exc:
+                    n_err += 1
+                    (err_dir / f"stage1_{ep_id}.json").write_text(
+                        json.dumps({"episode_id": ep_id, "video_path": ep.get("video_path"), "error": str(exc), "trace": traceback.format_exc()}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    print(f"[stage1-vd2 shard {args.shard_id}] ERROR {ep_id}: {exc}", flush=True)
+                finally:
+                    del video
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    t_win0 = time.perf_counter()
+        except Exception as exc:
+            for ep in grp:
+                ep_id = ep["episode_id"]
+                if not (tmp_dir / f"{ep_id}.npz").is_file():
+                    n_err += 1
+                    (err_dir / f"stage1_{ep_id}.json").write_text(
+                        json.dumps({"episode_id": ep_id, "video_path": vid_str, "error": str(exc), "trace": traceback.format_exc()}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+            print(f"[stage1-vd2 shard {args.shard_id}] STREAM ERROR {vid_str}: {exc}", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    # 2. Standalone / cleaned / KB4 episodes
+    for ep in standalone_eps:
+        ep_id = ep["episode_id"]
+        done_i += 1
         t0 = time.perf_counter()
         try:
             clean_p = (clean_dir / f"{ep_id}.mp4") if args.use_cleaned else None
             video, intr4, fps, used_clean = decode_episode_rgb(ep, clean_p)
-            T, H, W, _ = video.shape
-            fx, fy, cx, cy = [float(x) for x in intr4]
-            K = np.repeat(np.array([[[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]], dtype=np.float64), T, axis=0)
-            start_f = int(ep.get("start_frame") or 0)
-            sample = {"video": video, "K": K, "fps": float(fps), "source_frame_ids": np.arange(start_f, start_f + T, dtype=np.int64)}
-
-            t_inf0 = time.perf_counter()
-            pred = model(sample, mode="autoregressive", decode="clip", fit_mano=True, resize=int(args.resize))
-            t_inf = time.perf_counter() - t_inf0
-
-            mano_p = pred["mano"]
-            joint_p = pred["joint"]
-            valid = np.asarray(mano_p["valid"], dtype=bool)
-            joints_mano_order = model.mano.mano2joint(mano_p)
-            joints_op_raw = joints_mano_order[:, :, op_idx, :]
-            joints_direct_op = np.asarray(joint_p["joints3d"], dtype=np.float32)[:, :, op_idx, :]
-            go_raw = np.asarray(mano_p["global_orient"], dtype=np.float32)[:, :, 0, :, :]
-            hp_raw = np.asarray(mano_p["hand_pose"], dtype=np.float32)
-            bt_raw = np.asarray(mano_p["betas"], dtype=np.float32)
-
-            joints_cam = np.zeros((T, 2, 21, 3), dtype=np.float32)
-            joints_direct = np.zeros((T, 2, 21, 3), dtype=np.float32)
-            go_re = np.zeros((T, 2, 3, 3), dtype=np.float32)
-            hp_re = np.zeros((T, 2, 15, 3, 3), dtype=np.float32)
-            betas_med = np.zeros((2, 10), dtype=np.float32)
-
-            for hi in (0, 1):
-                vm = valid[:, hi] & np.isfinite(joints_op_raw[:, hi, 0, 2])
-                valid[:, hi] = vm
-                joints_cam[:, hi] = _fill_nan_seq(joints_op_raw[:, hi], vm)
-                vm_d = vm & np.isfinite(joints_direct_op[:, hi]).all(axis=(1, 2))
-                joints_direct[:, hi] = _fill_nan_seq(joints_direct_op[:, hi], vm_d) if vm_d.any() else joints_cam[:, hi]
-                go_re[:, hi] = _fill_nan_seq(go_raw[:, hi], vm)
-                hp_re[:, hi] = _fill_nan_seq(hp_raw[:, hi], vm)
-                betas_med[hi] = np.median(bt_raw[vm, hi], axis=0) if vm.any() else np.zeros((10,), dtype=np.float32)
-
-            out_tmp = tmp_dir / f"{ep_id}.tmp.npz"
-            out_final = tmp_dir / f"{ep_id}.npz"
-            np.savez_compressed(
-                out_tmp,
-                joints_cam=joints_cam,
-                joints_cam_direct=joints_direct,
-                global_orient_rotmat_right_equiv=go_re,
-                hand_pose_rotmat_right_equiv=hp_re,
-                betas=betas_med,
-                pred_valid=valid,
-                intrinsics=intr4,
-                image_hw=np.asarray([H, W], dtype=np.int32),
-                fps=np.asarray(float(fps), dtype=np.float32),
-                vd2_infer_s=np.asarray(float(t_inf), dtype=np.float32),
-                used_hardware_cleaner=np.asarray(bool(used_clean)),
-            )
-            out_tmp.rename(out_final)
+            _infer_and_save(ep, video, intr4, fps, used_clean, t0, done_i)
             n_ok += 1
-            if idx_i <= 3 or idx_i % 10 == 0 or idx_i == len(todo):
-                eta = ((time.perf_counter() - t_shard0) / idx_i) * (len(todo) - idx_i)
-                print(
-                    f"[stage1-vd2 shard {args.shard_id}] [{idx_i:4d}/{len(todo)}] {ep_id} (T={T}, clean={used_clean}) "
-                    f"L={int(valid[:,0].sum())} R={int(valid[:,1].sum())} | ep={time.perf_counter()-t0:.1f}s | ETA={eta/60:.1f}m",
-                    flush=True,
-                )
-            del video, sample, pred, mano_p, joint_p, joints_mano_order
+            del video
             gc.collect()
             torch.cuda.empty_cache()
         except Exception as exc:
