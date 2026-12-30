@@ -1,0 +1,31 @@
+# Python & build
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.DS_Store
+
+# Local environment & auto-generated paths
+.venv/
+config/env.sh
+.env
+
+# Third-party repos, weights, checkpoints & proprietary MANO files
+third_party/
+weights/
+*.pkl
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# Outputs, videos & logs
+outputs/
+logs/
+*.mp4
+*.mkv
+*.avi
+*.npz
