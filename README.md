@@ -53,8 +53,13 @@ We benchmarked `Raw → Route A` vs `SAM3 + MiniMax-Remover → Route A` on **3 
 | **Visible 2D Reproj (px @1024)** ↓ | **21.76** | 21.98 | Essentially tied (`ep04_oven L: 20.4→17.7 px`) |
 | **H100 Runtime / 300f Clip** | **~14 s** | ~368 s (`~26×` slower) | Stage 0 SAM3 (~200s) + MiniMax-Remover (~150s) |
 
-- **Recommended default (`--clean-hardware` OFF)**: Best metric 3D accuracy (`Cam3D`), zero inpainting Z-bias, and `~26×` faster (`13.6 s/ep`), since `ViDiHand2` already achieves `99.92%` recall directly on raw gloved videos.
-- **Enable `--clean-hardware` ON** when bulky cables/boxes physically cross over fingers or cause severe raw twist spikes (e.g., `c0027`: raw twist spike `112.2° → 63.5°`, IoU `+0.006`), or when downstream tasks prioritize **root-relative articulation / 2D overlay cleanliness** over monocular Z scale. Built-in **SAM3 Hand-ROI proximity shield** (`--hand-margin-px 90`) protects background desk objects from accidental erasure.
+- **Live Close-Up Quest & PICO A/B (`/public/quest_tactile_airplane/`: Quest `B1` `1280×1280` 320f + PICO `B2` `1024×1024` 320f — bulky glowing-green boxes on hand backs & thick cables)**:
+  - **Raw → Route A** achieves **`100.0%` valid frames** on all 4 hands, **`0` pose spikes `>25°`**, **`0` palm flips `>40°`**, `poseMax = 6.01°–10.80°`, `accFull = 0.44–1.55 mm/f²` in **`12–17 s/clip`**.
+  - **`--clean-hardware` → Route A** visually removes boxes/cables cleanly (`SAM3` masks `6.08%` on Quest B1 & `2.30%` on PICO B2, `~355 s/clip`, `~26×` slower) and leaves pure finger shape almost identical (`PA diff = 1.87–4.27 mm`). However, whenever the tilted box protrudes on the hand's **2D silhouette boundary**, painting the box volume with glove fabric visually inflates apparent hand width, shifting monocular 3D depth **`-5.6 to -16.5 mm` closer** (and causing visible mesh bulge on tilted edges).
+- **Recommended default (`--clean-hardware` OFF)**: Best silhouette & metric 3D accuracy (`Cam3D`), zero inpainting Z-closer drift, and **`~26×` faster** (`~14 s/ep` — 8 H100s process 2.4M frames in ~3.5 hours vs ~4 days with Stage 0).
+- **When to enable `--clean-hardware` ON**:
+  1. When you specifically want **clean cable/box-free RGB videos** (`cleaned_videos/*.mp4`) for downstream video/policy training.
+  2. **Selectively** on rare heavy-occlusion episodes flagged in `dataset_health.csv` (`pose_spikes_gt25 > 0` or `valid_ratio < 0.90`). Built-in **SAM3 Hand-ROI proximity shield** (`--hand-margin-px 90`) protects background desk objects from accidental erasure.
 
 ---
 
