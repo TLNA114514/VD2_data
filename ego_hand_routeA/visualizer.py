@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,10 @@ import numpy as np
 
 
 def find_ffmpeg() -> str | None:
-    """Locate ffmpeg on PATH or sibling to the active Python binary (e.g. conda env)."""
+    """Locate ffmpeg via FFMPEG_BIN, PATH, or sibling to the active Python binary (e.g. conda env)."""
+    env_bin = os.environ.get("FFMPEG_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
     cand = shutil.which("ffmpeg")
     if cand:
         return cand
@@ -25,6 +29,9 @@ def find_ffmpeg() -> str | None:
 
 
 def find_ffprobe() -> str | None:
+    env_bin = os.environ.get("FFPROBE_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
     cand = shutil.which("ffprobe")
     if cand:
         return cand

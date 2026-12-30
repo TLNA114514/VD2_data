@@ -114,6 +114,13 @@ export PYTHONUNBUFFERED=1
 export PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export PYTHONPATH="$REPO_ROOT:${PYTHONPATH:-}"
+# Ensure ffmpeg/ffprobe from any configured conda/venv env is visible to all substages
+for _py in "$PYTHON_BIN" "$MANO_PYTHON" "$VD_PYTHON" "$MMR_PYTHON" "$SAM3_PYTHON"; do
+  _dir="$(dirname "$_py")"
+  if [[ -d "$_dir" && ":$PATH:" != *":$_dir:"* ]]; then
+    export PATH="$_dir:$PATH"
+  fi
+done
 
 if [[ -z "$MANIFEST_PATH" ]]; then
   MANIFEST_PATH="$OUTPUT_DIR/manifest.json"
