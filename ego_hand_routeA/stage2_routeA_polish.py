@@ -146,6 +146,7 @@ def main() -> int:
                 fps = float(d["fps"])
                 vd2_infer_s = float(d["vd2_infer_s"])
                 used_cleaner = bool(d["used_hardware_cleaner"]) if "used_hardware_cleaner" in d else False
+                vd2_ckpt = str(d["vd2_ckpt"].item()) if "vd2_ckpt" in d else "pretrained"
 
             T = j_direct.shape[0]
             tac_npz_p = Path(ep["tactile_npz"]) if ep.get("tactile_npz") else None
@@ -229,6 +230,7 @@ def main() -> int:
             payload: dict[str, Any] = {
                 "hands": np.asarray(["left", "right"]),
                 "method": np.asarray("routeA_mmr_polished_v1" if used_cleaner else "routeA_vidihand2_polished_v1"),
+                "vd2_ckpt": np.asarray(vd2_ckpt),
                 "joints_cam": joints_cam,
                 "joints_2d": joints_2d,
                 "wrist_pos_cam": wrist_pos_cam,
@@ -263,6 +265,11 @@ def main() -> int:
                     is_already_pinhole=(used_cleaner and clean_p.is_file()),
                     render_strip=True, render_video=bool(args.render_qa_video),
                 )
+            elif args.overwrite:
+                for stale_name in ("qa_strip.jpg", "qa_overlay.mp4"):
+                    stale_p = ep_out / stale_name
+                    if stale_p.is_file():
+                        stale_p.unlink()
 
             qa = compute_self_qa_metrics(joints_cam, hp_out, go_out, pred_valid)
             summary = {
@@ -278,6 +285,7 @@ def main() -> int:
                 "action": ep.get("action", ""),
                 "text": ep.get("text", ""),
                 "used_hardware_cleaner": used_cleaner,
+                "vd2_ckpt": vd2_ckpt,
                 "camera_model": ep.get("camera_model"),
                 "intrinsics": [round(float(x), 3) for x in intr4],
                 "intrinsics_source": ep.get("intrinsics_source"),

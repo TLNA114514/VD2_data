@@ -54,6 +54,7 @@ def main() -> int:
     ap.add_argument("--shard-id", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--resize", type=int, default=480)
+    ap.add_argument("--vd2-ft-ckpt", type=Path, default=None, help="Optional fine-tuned/merged ViDiHand2 checkpoint dir (projector.safetensors + tower_lora.safetensors)")
     ap.add_argument("--use-cleaned", action="store_true", help="Prefer cleaned_videos/<ep_id>.mp4 from Stage 0")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--device", default="cuda")
@@ -93,8 +94,35 @@ def main() -> int:
 
     t_load0 = time.perf_counter()
     model = load_model(device=args.device)
+    vd2_ckpt_tag = "pretrained"
+    if args.vd2_ft_ckpt is not None:
+        from safetensors.torch import load_file
+        ckpt_dir = args.vd2_ft_ckpt.expanduser().resolve()
+        proj_p = ckpt_dir / "projector.safetensors"
+        lora_p = ckpt_dir / "tower_lora.safetensors"
+        if not proj_p.is_file() or not lora_p.is_file():
+            raise FileNotFoundError(f"Missing projector.safetensors or tower_lora.safetensors in {ckpt_dir}")
+        sd = load_file(str(proj_p), device="cpu")
+        n_h = 0
+        for hname in ("projector", "reader", "mano_heat", "amodal", "evidence", "gate", "tprec", "rprec"):
+            sub = {k[len(hname) + 1 :]: v for k, v in sd.items() if k.startswith(f"{hname}.")}
+            if sub:
+                getattr(model, hname).load_state_dict(sub, strict=True)
+                n_h += 1
+        ld = load_file(str(lora_p), device="cpu")
+        t_params = dict(model.tower.named_parameters())
+        for k, v in ld.items():
+            if k not in t_params:
+                raise KeyError(f"Unknown tower adapter key in {lora_p}: {k}")
+            t_params[k].data.copy_(v.to(device=t_params[k].device, dtype=t_params[k].dtype))
+        vd2_ckpt_tag = ckpt_dir.name
+        print(
+            f"[stage1-vd2 shard {args.shard_id}] Applied ViDiHand2 FT checkpoint '{vd2_ckpt_tag}' "
+            f"from {ckpt_dir} ({n_h} heads, {len(ld)} tower tensors)",
+            flush=True,
+        )
     op_idx = list(ManoModel.openpose)
-    print(f"[stage1-vd2 shard {args.shard_id}] Loaded ViDiHand2 ONCE in {time.perf_counter()-t_load0:.2f}s", flush=True)
+    print(f"[stage1-vd2 shard {args.shard_id}] Loaded ViDiHand2 ({vd2_ckpt_tag}) ONCE in {time.perf_counter()-t_load0:.2f}s", flush=True)
 
     def _infer_and_save(
         ep: dict[str, Any],
@@ -157,6 +185,7 @@ def main() -> int:
             fps=np.asarray(float(fps), dtype=np.float32),
             vd2_infer_s=np.asarray(float(t_inf), dtype=np.float32),
             used_hardware_cleaner=np.asarray(bool(used_clean)),
+            vd2_ckpt=np.asarray(vd2_ckpt_tag),
         )
         out_tmp.rename(out_final)
         if done_count <= 3 or done_count % 10 == 0 or done_count == len(todo):

@@ -15,6 +15,7 @@ Input Video(s)  (Single MP4/MKV | TouchWAM/Quest dir | LeRobot KB4 fisheye dir)
       │
       ├─► [Stage 1: Detector-Free 4D Lifting]
       │       ViDiHand2 (arXiv:2611.30597, autoregressive clip mode, in-memory KB4 undistortion)
+      │       + Optional `--vd2-ft-ckpt <dir>` drop-in glove domain-adaptation checkpoint (`Blend_W25`)
       │
       ├─► [Stage 2: Route A GPU MANO Polish]
       │       SO(3) Spike Pre-Repair + Whole-Sequence Shared-Beta Differentiable MANO IK
@@ -39,6 +40,19 @@ Evaluated across the **entire 625-episode `TachinGlove_Pro-E` benchmark** (**266
 | **Per-Episode `poseMax` Mean / P95 / Max** ↓ | 29.0° / 73.5° / **179.6°** | **9.9° / 19.0° / 56.5°** | Eliminates 180° flips |
 | **Global Palm Flips `>40°`** ↓ | 0 | **0** | Zero flips in 267k frames |
 | **H100 Throughput** | 4.79 s/ep | **13.62 s/ep** (2.37 GPU·h / 2.47 h video) | **Faster than real-time** |
+
+### Optional Glove Domain-Adaptation Checkpoint (`--vd2-ft-ckpt`)
+
+Pass `--vd2-ft-ckpt <dir>` (containing `projector.safetensors` + `tower_lora.safetensors`) to load a drop-in glove-adapted `ViDiHand2` checkpoint (e.g., `Blend_W25`, zero extra inference latency, ~89 FPS on H100). On **9,579 real-world Quest/PICO tactile-glove episodes (2,139,542 frames, 0 errors)** across 3 splits:
+
+| Metric (Full 9,579 Episodes / 2.14M Frames) | Pretrained `ViDiHand2` + Route A | **`Blend_W25` (`--vd2-ft-ckpt`) + Route A** | Improvement |
+|---|---:|---:|---|
+| **Wrist-Z Smoothness `mean_wrist_z_acc_mm`** ↓ | `0.121 / 0.144 / 0.209` | **`0.056 / 0.068 / 0.100`** | **-52.2% to -53.7%** |
+| **21-Joint Smoothness `mean_acc_full_mm`** ↓ | `0.785 / 0.726 / 1.270` | **`0.620 / 0.577 / 1.038`** | **-18.3% to -21.0%** |
+| **Local Pose Spikes `>25°`** ↓ | `1,754` | **`3`** | **-99.83%** |
+| **Global Palm Flips `>40°`** ↓ | `10` | **`0`** | **-100.0%** |
+| **Flagged Anomalous Episodes** ↓ | `234` | **`1`** | **-99.57%** |
+| **Mean Valid Hand Ratio (`L / R`)** ↑ | `99.27–99.82%` / `98.79–99.65%` | **`99.97–99.99%` / `99.88–99.98%`** | Near-100% coverage |
 
 ### When to Enable `--clean-hardware` (Stage 0 `SAM3` + `MiniMax-Remover`)?
 
@@ -111,6 +125,13 @@ source config/env.sh
 bash run.sh \
   --input /path/to/video_or_dataset_dir \
   --output ./outputs/run1 \
+  --qa-every 1
+
+# With optional glove-adapted ViDiHand2 checkpoint (drop-in, same speed)
+bash run.sh \
+  --input /path/to/video_or_dataset_dir \
+  --output ./outputs/run1_w25 \
+  --vd2-ft-ckpt /path/to/Blend_W25 \
   --qa-every 1
 
 # Close-Up Rig with Bulky Wrist Boxes / Cables (enables Stage 0 SAM3 + MiniMax-Remover)
@@ -188,6 +209,7 @@ bash slurm/submit_array.sh \
 
 | Key in `mano_routeA.npz` | Shape | Dtype | Description |
 |---|---|---|---|
+| `vd2_ckpt` | `()` | `str` | ViDiHand2 checkpoint tag (`"pretrained"` or `--vd2-ft-ckpt` folder name, e.g. `"Blend_W25"`) |
 | `joints_cam` | `(T, 2, 21, 3)` | `float32` | Physical camera-frame 3D joints (meters) |
 | `joints_2d` | `(T, 2, 21, 2)` | `float32` | 2D pixel projections `(u, v)` under `intrinsics` |
 | `wrist_pos_cam` | `(T, 2, 3)` | `float32` | Physical camera-frame wrist 3D positions (meters) |

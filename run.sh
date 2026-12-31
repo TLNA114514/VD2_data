@@ -34,6 +34,7 @@ DEFAULT_FOV_DEG="65.0"
 VIDEO_GLOB=""
 CHUNK_FRAMES="900"
 RESIZE="480"
+VD2_FT_CKPT="${VD2_FT_CKPT:-}"
 SHARD_ID="0"
 NUM_SHARDS="1"
 CLEAN_HARDWARE=0
@@ -59,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --video-glob)      VIDEO_GLOB="$2"; shift 2 ;;
     --chunk-frames)    CHUNK_FRAMES="$2"; shift 2 ;;
     --resize)          RESIZE="$2"; shift 2 ;;
+    --vd2-ft-ckpt)     VD2_FT_CKPT="$2"; shift 2 ;;
     --shard-id)        SHARD_ID="$2"; shift 2 ;;
     --num-shards)      NUM_SHARDS="$2"; shift 2 ;;
     --clean-hardware)  CLEAN_HARDWARE=1; shift ;;
@@ -90,6 +92,7 @@ Options:
   --default-fov-deg <deg>    Fallback horizontal FOV if uncalibrated (default: 65.0)
   --video-glob <pattern>     Optional glob filter during discovery
   --resize <int>             ViDiHand2 short-side canvas resize (default: 480)
+  --vd2-ft-ckpt <dir>        Optional fine-tuned/merged ViDiHand2 checkpoint dir (projector.safetensors + tower_lora.safetensors)
   --qa-every <N>             Render 6-frame qa_strip.jpg every N episodes (0=off, 1=all)
   --render-qa-video          Also render side-by-side qa_overlay.mp4 on QA episodes
   --no-verts                 Omit (T,2,778,3) verts_cam (~180KB/ep ultra-compact output)
@@ -163,6 +166,7 @@ fi
 # STAGE 1: Batched ViDiHand2
 echo "=== [$(date)] STAGE 1: ViDiHand2 Inference (Shard ${SHARD_ID}/${NUM_SHARDS}) ==="
 S1_ARGS=(--manifest "$MANIFEST_PATH" --vidihand-repo "$VD_REPO" --output-dir "$OUTPUT_DIR" --shard-id "$SHARD_ID" --num-shards "$NUM_SHARDS" --resize "$RESIZE")
+[[ -n "$VD2_FT_CKPT" ]] && S1_ARGS+=(--vd2-ft-ckpt "$VD2_FT_CKPT")
 [[ "$CLEAN_HARDWARE" -eq 1 ]] && S1_ARGS+=(--use-cleaned)
 [[ "$OVERWRITE" -eq 1 ]] && S1_ARGS+=(--overwrite)
 VD_PP="$REPO_ROOT:$VD_REPO"

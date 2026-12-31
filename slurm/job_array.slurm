@@ -21,6 +21,7 @@ CMD=(bash "$REPO_ROOT/run.sh"
   --qa-every "${QA_EVERY:-0}"
   --skip-summarize
 )
+[[ -n "${VD2_FT_CKPT:-}" ]] && CMD+=(--vd2-ft-ckpt "$VD2_FT_CKPT")
 [[ "${CLEAN_HARDWARE:-0}" -eq 1 ]] && CMD+=(--clean-hardware)
 [[ -n "${HW_PROMPTS:-}" ]] && CMD+=(--hw-prompts "$HW_PROMPTS")
 [[ "${RENDER_QA_VIDEO:-0}" -eq 1 ]] && CMD+=(--render-qa-video)

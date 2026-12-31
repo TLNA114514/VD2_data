@@ -24,8 +24,11 @@ def summarize_run(output_dir: Path) -> dict[str, Any]:
     tot_vd2_s = tot_pol_s = 0.0
     pmax_all, acc_all, wzacc_all = [], [], []
     spikes_tot = flips_tot = 0
+    ckpt_counts: dict[str, int] = {}
 
     for s in summaries:
+        ck = str(s.get("vd2_ckpt") or "pretrained")
+        ckpt_counts[ck] = ckpt_counts.get(ck, 0) + 1
         qa = s["qa"]
         ql, qr = qa["left"], qa["right"]
         T = int(qa["frames"])
@@ -90,6 +93,7 @@ def summarize_run(output_dir: Path) -> dict[str, Any]:
 
     report = {
         "pipeline": "ego_hand_routeA_v1",
+        "vd2_ckpt_counts": ckpt_counts,
         "manifest_episodes": len(manifest),
         "completed_episodes": len(summaries),
         "error_files": len(errors),
@@ -124,6 +128,7 @@ def _write_label_format_readme(out_root: Path, report: dict[str, Any]) -> None:
 本目录包含由 [`ego_hand_routeA`](https://github.com/TLNA114514/VD2_data)（`ViDiHand2` 4D 无检测器重建 + Route A 全局共享 `betas` 可微 MANO IK + SO(3) 尖刺修复 + 双手防穿模）生成的**相机系双手 3D 手部姿态、关节点与 MANO 网格标签**。
 
 - **已完成片段数**：`{report['completed_episodes']}` / `{report['manifest_episodes']}`（总计 `{report['total_frames']:,}` 帧，错误文件 `{report['error_files']}`，健康告警 `{report['health_summary']['flagged_episodes_count']}`）
+- **ViDiHand2 权重分布**：`{json.dumps(report.get('vd2_ckpt_counts', {}), ensure_ascii=False)}`
 
 ---
 
@@ -167,6 +172,7 @@ def _write_label_format_readme(out_root: Path, report: dict[str, Any]) -> None:
 |---|---|---|---|
 | `hands` | `(2,)` | `str` | `["left", "right"]` |
 | `method` | `()` | `str` | 算法版本标识（`"routeA_vidihand2_polished_v1"`） |
+| `vd2_ckpt` | `()` | `str` | 所使用的 ViDiHand2 权重标识（如 `"Blend_W25"` 或 `"pretrained"`） |
 | `joints_cam` | `(T, 2, 21, 3)` | `float32` | 物理相机系 3D 关节点坐标（米，OpenPose-21 顺序） |
 | `joints_2d` | `(T, 2, 21, 2)` | `float32` | 用 `intrinsics` 针孔投影到原图画面的 2D 像素坐标 `(u, v)` |
 | `wrist_pos_cam` | `(T, 2, 3)` | `float32` | 物理相机系手腕 3D 坐标（等价于 `joints_cam[:, :, 0, :]`，米） |

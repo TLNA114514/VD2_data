@@ -17,6 +17,7 @@ TIME_LIMIT="01:00:00"
 PARTITION=""
 ACCOUNT=""
 RESIZE="480"
+VD2_FT_CKPT="${VD2_FT_CKPT:-}"
 CLEAN_HARDWARE=0
 HW_INFER_RES="768"
 HW_STEPS="12"
@@ -42,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --partition)       PARTITION="$2"; shift 2 ;;
     --account)         ACCOUNT="$2"; shift 2 ;;
     --resize)          RESIZE="$2"; shift 2 ;;
+    --vd2-ft-ckpt)     VD2_FT_CKPT="$2"; shift 2 ;;
     --clean-hardware)  CLEAN_HARDWARE=1; shift ;;
     --hw-infer-res)    HW_INFER_RES="$2"; shift 2 ;;
     --hw-steps)        HW_STEPS="$2"; shift 2 ;;
@@ -65,6 +67,7 @@ Options:
   --time <HH:MM:SS>          Per-shard Slurm walltime (default: 01:00:00)
   --partition <name>         Slurm partition(s), e.g. gpu or icrc_group,gpu
   --account <name>           Slurm account name (optional)
+  --vd2-ft-ckpt <dir>        Optional fine-tuned/merged ViDiHand2 checkpoint dir (projector.safetensors + tower_lora.safetensors)
   --clean-hardware           Enable Stage 0 (SAM3 + MiniMax-Remover hardware/cable removal)
   --hw-prompts "<p1,p2>"     Optional comma-separated SAM3 hardware prompts
   --intrinsics fx,fy,cx,cy   Explicit pinhole intrinsics (optional)
@@ -88,7 +91,7 @@ LOG_DIR="$OUTPUT_DIR/logs"
 mkdir -p "$LOG_DIR"
 
 export REPO_ROOT INPUT_PATH WINDOWS_JSONL DATASET_ROOT OUTPUT_DIR INTRINSICS DEFAULT_FOV_DEG VIDEO_GLOB CHUNK_FRAMES
-export NUM_SHARDS="$GPUS" RESIZE CLEAN_HARDWARE HW_INFER_RES HW_STEPS HW_PROMPTS QA_EVERY RENDER_QA_VIDEO NO_VERTS USE_TACTILE OVERWRITE
+export NUM_SHARDS="$GPUS" RESIZE VD2_FT_CKPT CLEAN_HARDWARE HW_INFER_RES HW_STEPS HW_PROMPTS QA_EVERY RENDER_QA_VIDEO NO_VERTS USE_TACTILE OVERWRITE
 
 SBATCH_COMMON=(--export=ALL)
 [[ -n "$PARTITION" ]] && SBATCH_COMMON+=(--partition="$PARTITION")
